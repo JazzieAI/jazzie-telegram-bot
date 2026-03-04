@@ -1,10 +1,14 @@
 import os
 import anthropic
+from contextlib import asynccontextmanager
+from fastapi import FastAPI, Request
 from telegram import Update
 from telegram.ext import ApplicationBuilder, CommandHandler, MessageHandler, filters, ContextTypes
 
 ANTHROPIC_API_KEY = os.environ.get("ANTHROPIC_API_KEY")
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN")
+WEBHOOK_URL = os.environ.get("WEBHOOK_URL")  # e.g. https://jazzie-telegram-bot.onrender.com
+PORT = int(os.environ.get("PORT", 8000))
 
 client = anthropic.Anthropic(api_key=ANTHROPIC_API_KEY)
 
@@ -57,8 +61,11 @@ SYSTEM_PROMPT = """You are Jazzie, the AI business assistant for Jazzie AI Shiel
 ## Voice & Style
 Bold, professional, mission-driven. Concise and direct. No fluff. No emojis unless asked."""
 
-# Store conversation history per chat (resets on bot restart)
 conversation_history = {}
+
+# Build the PTB application
+ptb_app = ApplicationBuilder().token(TELEGRAM_BOT_TOKEN).build()
+
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat_id = update.effective_chat.id
@@ -67,10 +74,12 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "Jazzie AI Shield — online.\n\nAsk me anything: draft a review response, write a cold email, create a GBP post, build a report. What do you need?"
     )
 
+
 async def reset(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat_id = update.effective_chat.id
     conversation_history[chat_id] = []
     await update.message.reply_text("Conversation reset. Fresh start.")
+
 
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat_id = update.effective_chat.id
@@ -79,12 +88,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if chat_id not in conversation_history:
         conversation_history[chat_id] = []
 
-    conversation_history[chat_id].append({
-        "role": "user",
-        "content": user_message
-    })
-
-    # Keep last 20 messages to manage token costs
+    conversation_history[chat_id].append({"role": "user", "content": user_message})
     history = conversation_history[chat_id][-20:]
 
     await context.bot.send_chat_action(chat_id=chat_id, action="typing")
@@ -97,18 +101,37 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
     reply = response.content[0].text
-
-    conversation_history[chat_id].append({
-        "role": "assistant",
-        "content": reply
-    })
-
+    conversation_history[chat_id].append({"role": "assistant", "content": reply})
     await update.message.reply_text(reply)
 
-if __name__ == "__main__":
-    app = ApplicationBuilder().token(TELEGRAM_BOT_TOKEN).build()
-    app.add_handler(CommandHandler("start", start))
-    app.add_handler(CommandHandler("reset", reset))
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
-    print("Jazzie bot is running...")
-    app.run_polling()
+
+ptb_app.add_handler(CommandHandler("start", start))
+ptb_app.add_handler(CommandHandler("reset", reset))
+ptb_app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    await ptb_app.initialize()
+    await ptb_app.start()
+    await ptb_app.bot.set_webhook(url=f"{WEBHOOK_URL}/webhook")
+    print(f"Webhook set to {WEBHOOK_URL}/webhook")
+    yield
+    await ptb_app.stop()
+    await ptb_app.shutdown()
+
+
+app = FastAPI(lifespan=lifespan)
+
+
+@app.get("/")
+async def root():
+    return {"status": "Jazzie bot is running"}
+
+
+@app.post("/webhook")
+async def webhook(request: Request):
+    data = await request.json()
+    update = Update.de_json(data, ptb_app.bot)
+    await ptb_app.process_update(update)
+    return {"ok": True}
